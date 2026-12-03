@@ -2,21 +2,21 @@ import fs from "fs";
 import path from "path";
 import express from "express";
 import ws from "ws";
-import showdown from "showdown";
+import { marked } from "marked";
+import sanitizeHtml from "sanitize-html";
 import { HtmlToMarkdown } from "./html-parser";
 import { resolveTag } from "./tag-resolver";
 
-const converter = new showdown.Converter({
-  tables: true,
-  strikethrough: true,
-  simpleLineBreaks: true,
-  tasklists: true,
-});
 const port = Number.parseInt(`${process.env.PORT || 2998}`);
+const host = "127.0.0.1";
+const projectDir = path.resolve(__dirname, "..");
 const app = express();
-app.use(express.static(".", {}));
-const wss = new ws.Server({ port: port + 1 });
-const connections: ws[] = [];
+app.use("/assets", express.static(path.join(projectDir, "assets")));
+app.use("/badges", express.static(path.join(projectDir, "badges")));
+app.get(["/README.md", "/OLDER_SOFTWARE.md"], (req, res) => {
+  res.sendFile(path.basename(req.path), { root: projectDir });
+});
+const wss = new ws.Server({ host, port: port + 1 });
 
 const sourceDir = path.resolve(path.join(__dirname, "sources"));
 console.log("Source dir", sourceDir);
@@ -52,15 +52,15 @@ fs.watch(sourceDir, { recursive: true }, async (operation, file) => {
   }
   console.log(file);
   await prepareFile(path.join(sourceDir, file));
-  connections.forEach((connection) => {
-    connection.send("reload");
-  });
+  for (const connection of wss.clients) {
+    if (connection.readyState === ws.OPEN) connection.send("reload");
+  }
 });
 
 app.get("/reload.js", (_, res) => {
   res.send(
     `
-        const socket = new WebSocket('ws://localhost:${port + 1}');
+        const socket = new WebSocket('ws://${host}:${port + 1}');
         socket.addEventListener('message', (event) => {
             if (event.data === 'reload') {
                 window.location.reload();
@@ -76,11 +76,24 @@ app.get("/reload.js", (_, res) => {
   );
 });
 
-app.get("*", async (req, res) => {
+app.get(["/", "/README.html", "/OLDER_SOFTWARE.html"], (req, res, next) => {
   const absolute = req.path.slice(1) || "README.html";
   console.log(`Load ${absolute}`);
   const markdown = fileResponses.get(absolute);
-  const compiledTemplatePreview = converter.makeHtml(markdown);
+  if (markdown === undefined) return next();
+  const compiledTemplatePreview = sanitizeHtml(
+    marked.parse(markdown, { gfm: true, breaks: true, async: false }),
+    {
+      allowedTags: [...sanitizeHtml.defaults.allowedTags, "img", "picture", "source", "details", "summary", "input"],
+      allowedAttributes: {
+        ...sanitizeHtml.defaults.allowedAttributes,
+        "*": ["align", "valign", "class"],
+        img: ["src", "srcset", "alt", "width", "height", "loading", "title"],
+        source: ["srcset", "media", "type"],
+        input: [{ name: "type", values: ["checkbox"] }, "checked", "disabled"],
+      },
+    },
+  );
   res.send(
     `<html><head>
     <script src="/reload.js"></script>
@@ -163,11 +176,9 @@ app.get("*", async (req, res) => {
     }
   </style></head><body><div id="readme">${compiledTemplatePreview}</div></body></html>`
   );
-  res.end();
 });
 
 wss.on("connection", (ws) => {
-  connections.push(ws);
   ws.send("welcome");
 });
 
@@ -175,6 +186,6 @@ app.use(function (req, res) {
   res.status(404).send("Page not found");
 });
 
-app.listen(port, () => {
-  console.log(`Listening on http://localhost:${port}`);
+app.listen(port, host, () => {
+  console.log(`Listening on http://${host}:${port}`);
 });
